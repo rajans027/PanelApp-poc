@@ -1,0 +1,175 @@
+.zap_common:
+  stage: zap_scan
+  image:
+    name: zaproxy/zap-weekly
+  needs: []
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+  before_script:
+    - |
+      echo ENVIRONMENT: $ENV
+      echo TF_WORKSPACE: $TF_WORKSPACE
+      echo ENDPOINT: $ENDPOINT
+    - mkdir /zap/wrk
+    - echo "Starting Zed Attack Proxy Scan"
+  after_script:
+    - mkdir ${CI_BUILDS_DIR}/${CI_PROJECT_PATH}/zap
+    - mv /zap/wrk/zap_report* ${CI_BUILDS_DIR}/${CI_PROJECT_PATH}
+  variables:
+    ENV: $env_name
+    TF_WORKSPACE: $tf_workspace
+    BASE_URL_EXTERNAL: https://panelapp-${ENV}.genomicsengland.co.uk
+    BASE_URL_INTERNAL: https://panelapp-${ENV}.aws.gel.ac
+  artifacts:
+    when: always
+    paths:
+      - zap_report*
+  allow_failure:
+    exit_codes:
+      - 1
+      - 2
+  rules:
+    - if: $env_name == "prod"
+      when: never
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $tf_workspace != "default" && $ENDPOINT_TYPE != "internal"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "zap-scan"
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/ && $env_name == "dev" && $tf_workspace != "default"
+      when: manual
+      allow_failure: true
+      variables:
+        BASE_URL_INTERNAL: https://${tf_workspace}.panelapp-${ENV}.aws.gel.ac
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/ && $env_name == "dev"
+      when: manual
+      allow_failure: true
+
+.zap_api:
+  extends: .zap_common
+  script:
+    - zap-api-scan.py -D 1 -c ${CI_BUILDS_DIR}/${CI_PROJECT_PATH}/cicd/zap-api.conf -f openapi -t "$ENDPOINT" -r "$REPORT.html" -J "$REPORT.json"
+  variables:
+    REPORT: zap_report-api-${ENDPOINT_TYPE}-${CI_JOB_STARTED_AT}
+
+.zap_web:
+  extends: .zap_common
+  script:
+    - zap-baseline.py -D 1 -c ${CI_BUILDS_DIR}/${CI_PROJECT_PATH}/cicd/zap-web.conf -t "$ENDPOINT" -r "$REPORT.html" -J "$REPORT.json"
+  variables:
+    REPORT: zap_report-web-${ENDPOINT_TYPE}-${CI_JOB_STARTED_AT}
+
+zap_web_external:
+  extends: .zap_web
+  variables:
+    ENDPOINT_TYPE: external
+    ENDPOINT: $BASE_URL_EXTERNAL/
+
+zap_web_internal:
+  extends: .zap_web
+  variables:
+    ENDPOINT_TYPE: internal
+    ENDPOINT: $BASE_URL_INTERNAL/
+
+zap_api_external:
+  extends: .zap_api
+  variables:
+    ENDPOINT_TYPE: external
+    ENDPOINT: $BASE_URL_EXTERNAL/api/docs/?format=openapi
+
+zap_api_internal:
+  extends: .zap_api
+  variables:
+    ENDPOINT_TYPE: internal
+    ENDPOINT: $BASE_URL_INTERNAL/api/docs/?format=openapi
+
+zap_transform:
+  image:
+    name: python:3.12.4-alpine3.19
+  stage: security_scan_reporting
+  before_script:
+    - apk add --no-cache jq envsubst
+  script:
+    - |
+      set -x
+      for report in zap_report-*.json; do
+        cat "$report" | jq "
+          {
+            date: \"$CI_JOB_STARTED_AT\",
+            account: {
+              id: \"$AWS_ACCOUNT_ID\",
+              name: \"$AWS_ACCOUNT_NAME\"
+            },
+            findings: [
+              .site[].alerts[] |
+              {
+                id: [\"ZAP\", .name]|join(\": \"),
+                severity: .riskdesc,
+                score: .riskdesc | (
+                  if .| startswith(\"High\") then 7
+                  elif .|startswith(\"Medium\") then 4
+                  elif .|startswith(\"Low\") then 1
+                  else 0 end
+                ),
+                description: .desc,
+                resources: [
+                  {
+                    id: .instances[] | [.method, .uri] | join(\" \"),
+                    account: {
+                      id: \"$AWS_ACCOUNT_ID\",
+                      name: \"$AWS_ACCOUNT_NAME\"
+                    },
+                    type: \"URI\"
+                  }
+                ]
+              }
+            ]
+          }" > "transformed-${report}"
+      done
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "zap-scan"
+      when: always
+  artifacts:
+    paths:
+      - transformed-*.json
+
+zap_stats:
+  extends:
+    - .security_scan_config
+  image:
+    name: python:3.12.4-alpine3.19
+  stage: security_scan_reporting
+  needs:
+    - zap_transform
+  before_script:
+    - apk add --no-cache jq envsubst
+    - pip install --progress-bar=off requests tabulate
+  script:
+    - scripts/scan_reports stats transformed-*.json | tee stats-all-findings-${CI_JOB_STARTED_AT}.txt
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "zap-scan"
+      when: always
+  artifacts:
+    when: always
+    paths:
+      - stats-*.txt
+
+zap_jira:
+  extends:
+    - .security_scan_config
+  image:
+    name: python:3.12.4-alpine3.19
+  stage: security_scan_reporting
+  needs:
+    - zap_transform
+  before_script:
+    - apk add --no-cache jq envsubst
+    - pip install --progress-bar=off requests tabulate
+  script:
+    - scripts/scan_reports create --label zap-scanner transformed-*.json
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "zap-scan"
+      when: always

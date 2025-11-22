@@ -1,0 +1,36 @@
+services:
+  terraform:
+    image: hashicorp/terraform:1.9.8
+    entrypoint: "/bin/sh -c 'apk add make && /bin/sh'"
+    working_dir: /var/tmp/code/terraform
+    volumes:
+      - .:/var/tmp/code/:rw
+
+  scan_reports:
+    image: python:3.12.4-alpine3.19
+    entrypoint: >
+      /bin/sh -c "set -x
+      && apk add aws-cli jq bash
+      && pip install --progress-bar=off requests tabulate
+      && aws configure set cli_timestamp_format iso8601
+      && /bin/bash
+      "
+    working_dir: /var/app
+    environment:
+      APP_NAME: panelapp
+      APP_TITLE: PanelApp
+      JIRA_COMPONENT: PanelApp
+      JIRA_CUSTOM_FIELD_ACCEPTANCE_CRITERIA: "customfield_10701"
+      JIRA_CUSTOM_FIELD_EPIC: "customfield_10007"
+      JIRA_CUSTOM_FIELD_EPIC_NAME: "customfield_10008"
+      JIRA_CUSTOM_FIELD_SPRINT: "customfield_10006"
+      JIRA_CUSTOM_FIELD_STORY_POINTS: "customfield_10004"
+      JIRA_EPIC_TITLE_PATTERN:  "PanelApp / GMS Panels security fixes (Q{Q} {YYYY1}/{YY2})"
+      JIRA_EPIC_COMPONENTS: PanelApp,GMS Panels
+      JIRA_PROJECT_KEY: PANELAPP
+      JIRA_SPRINT_ID: 2838
+      JIRA_TOKEN: "${JIRA_TOKEN}"
+      JIRA_TRANSITIONS_TO_DESIRED_STATE: "431,441"
+      JIRA_EPIC_TRANSITIONS_TO_DESIRED_STATE: "21,41"
+    volumes:
+      - .:/var/app:ro

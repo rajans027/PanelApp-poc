@@ -1,0 +1,602 @@
+include:
+  - local: cicd/config.yml
+  - local: cicd/envs.yml
+  - local: cicd/dependencies.yml
+  - local: cicd/security_scan.yml
+  - local: cicd/zap_scan.yml
+  - component: $CI_SERVER_FQDN/genomicsengland/secure-sdlc/cicd-components/secrets-detection/secretsdetection@2
+    inputs:
+      rules:
+        - if: $CI_PIPELINE_SOURCE == 'schedule' || $ws_action == 'destroy'
+          when: never
+        - if: $CI_PIPELINE_SOURCE =~ /^(push|merge_request_event)$/
+        - if: $CI_COMMIT_REF_PROTECTED
+  - component: $CI_SERVER_FQDN/genomicsengland/secure-sdlc/cicd-components/sast/sast@1
+    inputs:
+      rules:
+        - if: $CI_PIPELINE_SOURCE == 'schedule' || $ws_action == 'destroy'
+          when: never
+        - if: $CI_PIPELINE_SOURCE =~ /^(push|merge_request_event)$/
+        - if: $CI_COMMIT_REF_PROTECTED
+  - component: $CI_SERVER_FQDN/genomicsengland/secure-sdlc/cicd-components/iac_security_scanning/iacsecurityscanning@1
+    inputs:
+      rules:
+        - if: $CI_PIPELINE_SOURCE == 'schedule' || $ws_action == 'destroy'
+          when: never
+        - if: $CI_PIPELINE_SOURCE =~ /^(push|merge_request_event)$/
+        - if: $CI_COMMIT_REF_PROTECTED
+  - component: $CI_SERVER_FQDN/genomicsengland/secure-sdlc/cicd-components/cve-dependency-scanning/cve-dependency-scanning@3
+    inputs:
+      allow_failure: true
+      rules:
+        - if: $CI_PIPELINE_SOURCE == 'schedule' || $ws_action == 'destroy'
+          when: never
+        - if: $CI_PIPELINE_SOURCE =~ /^(push|merge_request_event)$/
+        - if: $CI_COMMIT_REF_PROTECTED
+
+variables:
+  AWS_REGION: eu-west-2
+  AWS_DEFAULT_REGION: ${AWS_REGION}
+  DOCKER_TERRAFORM: hashicorp/terraform:${TF_VERSION}
+  DOCKER_PYTHON: python:3.11.9-alpine3.19
+  DOCKER_IN_DOCKER: docker:24.0.1-dind
+  DOCKER_DRIVER: overlay2
+  DOCKER_HOST: tcp://docker:2376/
+  DOCKER_TLS_CERTDIR: "/certs"
+  DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+  DOCKER_TLS_VERIFY: 1
+  FF_GITLAB_REGISTRY_HELPER_IMAGE: 1
+  FF_TIMESTAMPS: true
+  AWS_ASSUME_ROLE: "arn:aws:iam::${AWS_ACCOUNT_ID}:role/CIDeploypanelapp"
+  ECR_ACCOUNT_ID: 577192787797
+  ECR_REGISTRY: "${ECR_ACCOUNT_ID}.dkr.ecr.eu-west-2.amazonaws.com"
+  ECR_ASSUME_ROLE: "arn:aws:iam::${ECR_ACCOUNT_ID}:role/CIDeploypanelapp"
+  ECR_REPOSITORY: panelapp
+  WORKFLOW_NAME: "Deploying [$env_name:$tf_workspace]: app: $app_version, infra: $infra_version"
+  TAGGER_REGISTRY: $ECR_ACCOUNT_ID
+  TAGGER_REPOSITORY: $ECR_REPOSITORY
+  TAGGER_ENVIRONMENTS: "build,dev,test,e2e,uat,prod"
+  #  TAGGER_DEBUG: 'yes'
+  CI_DEBUG_TRACE: "false"
+  #  TF_LOG: DEBUG
+  env_name:
+    description: "Environment to deploy to"
+    value: dev
+    options:
+      - dev
+      - test
+      - e2e
+      - "### regulated environments"
+      - uat
+      - prod
+  app_version:
+    description: "Version to deploy (default from cicd/dependencies.yml)"
+    value: $PANELAPP_VERSION
+  infra_version: $CI_COMMIT_REF_NAME
+  snapshot_arn:
+    description: "ARN of snapshot to use for the database; DESTRUCTIVE action"
+    value: ""
+  tf_workspace:
+    description: "Terraform workspace (DEV only)"
+    value: default
+    options:
+      - default
+      - curation
+      - development
+      - infra
+      - experimental
+      - firedrill
+  ws_action:
+    description: "Whether to create or destroy a workspace (DEV only)"
+    value: create
+    options:
+      - create
+      - destroy
+  auto_approve:
+    description: "Whether to stop for approval before terraform deploy (non-default workspaces only)"
+    value: "false"
+    options:
+      - "true"
+      - "false"
+  jira_ticket:
+    value: ""
+    description: "Jira ticket to link test results to"
+
+default:
+  tags:
+    - $PIPELINE_CONFIG_RUNNER_TAG_NON_PROD
+
+stages:
+  - plan
+  - deploy
+  - test
+  - inspector_containers
+  - inspector_resources
+  - security_hub
+  - zap_scan
+  - security_scan_reporting
+
+services:
+  - name: $DOCKER_IN_DOCKER
+    alias: docker
+    command:
+      - "--registry-mirror"
+      - "https://docker.artifactory.aws.gel.ac"
+
+dot_env:
+  stage: .pre
+  image: alpine:3.19
+  before_script:
+    - apk add jq
+  script: |-
+    (
+      echo "TEST_VERSION=${app_version} / ${infra_version}"
+      if [ -n "$jira_ticket" ]; then
+        echo "JIRA_TICKET=$jira_ticket"
+        echo "XRAY_TEST_EXECUTION=true"
+      else
+        echo "JIRA_TICKET="
+        echo "XRAY_TEST_EXECUTION=false"
+      fi
+      # named components
+      if [ "$tf_workspace" = "default" ]; then
+        echo "ws_product=panelapp"
+        echo "ws_env_product=$env_name-panelapp"
+        echo "aurora_cluster=aurora-$env_name"
+      else
+        echo "ws_product=$tf_workspace-panelapp"
+        echo "ws_env_product=$tf_workspace-$env_name-panelapp"
+        echo "aurora_cluster=aurora-$tf_workspace-$env_name-panelapp"
+      fi
+    ) | tee dot_env.txt
+  artifacts:
+    reports:
+      dotenv: dot_env.txt
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "schedule"
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "ws-destroy" && $tf_workspace != "default"
+    - if: $FIRE_DRILL == "true"
+
+debug:
+  stage: .pre
+  needs: [dot_env]
+  script:
+    - env -u CI_JOB_JWT_V1 -u CI_JOB_JWT_V2 -u gel_gitlab_runner_key | sort
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "schedule"
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "ws-destroy" && $tf_workspace != "default"
+    - if: $FIRE_DRILL == "true"
+
+pre-commit-hooks:
+  stage: .pre
+  image: $DOCKER_PYTHON
+  before_script:
+    - apk add git bash ruby
+    - python3 -m venv /venv
+    - . /venv/bin/activate
+    - pip install pre-commit
+  script:
+    - pre-commit run --all-files
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+
+.deploy:
+  image:
+    name: $DOCKER_TERRAFORM
+    entrypoint: ["/bin/sh", "-c"]
+  environment:
+    name: $env_name
+  before_script:
+    - apk --no-cache add --update python3 curl jq aws-cli py3-boto3
+
+.tag:
+  image: alpine:3.19
+  environment:
+    name: $env_name
+  before_script:
+    - apk add aws-cli jq py3-boto3
+    - source scripts/assume_role.sh
+  variables:
+    AWS_ASSUME_ROLE: $ECR_ASSUME_ROLE
+
+# Deploy all the things
+
+check_version:
+  stage: .pre
+  extends: .tag
+  needs: [dot_env]
+  script:
+    - "printf '###\n### checking application version: %s\n###\n' \"$app_version\""
+    - scripts/tagger tag-exists "$app_version"
+    - test "$env_name" != e2e || scripts/tagger validate-version "$app_version"
+    - test "$env_name" != uat || scripts/tagger validate-version --no-alpha --no-beta "$app_version"
+    - test "$env_name" != prod || scripts/tagger validate-version --no-alpha --no-beta --no-rc "$app_version"
+    - "printf '###\n### checking infrastructure version: %s\n###\n' \"$infra_version\""
+    - test "$env_name" != e2e || scripts/tagger validate-version "$infra_version"
+    - test "$env_name" != uat || scripts/tagger validate-version --no-alpha --no-beta "$infra_version"
+    - test "$env_name" != prod || scripts/tagger validate-version --no-alpha --no-beta --no-rc "$infra_version"
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+    - if: $FIRE_DRILL == "true"
+
+check_jira:
+  stage: .pre
+  image:
+    name: python:3.12.4-alpine3.19
+  before_script:
+    - apk add aws-cli jq
+    - pip install --progress-bar=off requests tabulate
+  script:
+    scripts/scan_reports get "$jira_ticket" >/dev/null
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $jira_ticket != ""
+
+check_side_cars:
+  stage: .pre
+  extends:
+    - .tag
+    - .side_cars
+  script:
+    - |
+      LATEST_DATADOG=ce_org_datadog_images:$(
+        aws ecr list-images --registry-id $CORE_BAKERY \
+          --repository-name ce_org_datadog_images \
+          --query 'imageIds[].imageTag' --output text \
+        | tr '\t' '\n' \
+        | sed -nEe '/^[0-9]{4}\.[0-9]{2}\.[0-9]{2}$/p' \
+        | sort | tail -n 1
+      )
+      USED_DATADOG="${datadog_agent##*/}"
+      printf "Latest:\t%s\nUsed:\t%s\n" "$LATEST_DATADOG" "$USED_DATADOG"
+    - test "$LATEST_DATADOG" = "$USED_DATADOG" || exit 100
+  variables:
+    CORE_BAKERY: 877059142592
+  allow_failure:
+    exit_codes:
+      - 100
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+
+scan:
+  stage: plan
+  needs: [dot_env]
+  environment:
+    name: $env_name
+  image: $DOCKER_IN_DOCKER
+  # kics-scan ignore-block # false positive: "%s" mistaken for secret: ET-969
+  before_script:
+    - apk add aws-cli jq py3-boto3
+    - |
+      export $(printf "AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s AWS_SESSION_TOKEN=%s" \
+        $(aws sts assume-role \
+          --role-arn "${AWS_ASSUME_ROLE}" \
+          --role-session-name "gitlab-ci-${CI_PROJECT_NAME}-${CI_PIPELINE_IID}" \
+          --query "Credentials.[AccessKeyId,SecretAccessKey,SessionToken]" \
+          --output text
+        )
+      )
+  script:
+    - while [ "$(aws ecr describe-image-scan-findings --repository-name "$ECR_REPOSITORY" --image-id imageTag="$app_version" --query '@.imageScanStatus.status' --output text)" != "ACTIVE" ]; do sleep 10; done
+    - aws ecr describe-image-scan-findings --repository-name "$ECR_REPOSITORY" --image-id imageTag="${app_version}" | tee "inspector_findings_${app_version}.json"
+    - count_findings () { jq ".imageScanFindings.findingSeverityCounts.$1 // 0" "inspector_findings_${app_version}.json"; }
+    - |
+      if [ "$(count_findings CRITICAL)" -gt 0 ]; then
+        echo -e "\e[91mThe image "$ECR_REPOSITORY:${app_version}" has $(count_findings CRITICAL) CRITICAL findings.\e[0m"
+        exit 101
+      elif [ "$(count_findings HIGH)" -gt 0 ]; then
+        echo -e "\e[93mThe image "$ECR_REPOSITORY:${app_version}" has $(count_findings HIGH) HIGH findings.\e[0m"
+        exit 102
+      else
+        echo -e "\e[92mAll good!\e[0m"
+      fi
+  variables:
+    AWS_ASSUME_ROLE: $ECR_ASSUME_ROLE
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+  allow_failure:
+    exit_codes:
+      - 101
+      - 102
+  artifacts:
+    paths:
+      - "inspector_findings_${app_version}.json"
+    when: on_failure
+
+.plan:
+  stage: plan
+  needs: [dot_env]
+  extends:
+    - .deploy
+    - .side_cars
+  script:
+    - printf '###\n### terraform plan\n###\n'
+    - TF_WORKSPACE="" terraform -chdir=terraform init -backend-config="backends/${ENV}.backend"
+    - terraform -chdir=terraform workspace list
+    - if [ "$ws_action" = "destroy" ]; then plan_option="-destroy"; fi
+    - |
+      if [ -n "$SNAPSHOT_ARN" ]; then
+        (
+          source scripts/assume_role.sh
+          aws rds describe-db-cluster-snapshots --filter="Name=db-cluster-snapshot-id,Values=$SNAPSHOT_ARN" --query DBClusterSnapshots[].Status --output text | grep -q available || { echo "snapshot $SNAPSHOT_ARN does not exists" >&2; exit 1; }
+        )
+        terraform -chdir=terraform plan --lock-timeout=90s $plan_option \
+          -var-file="vars/${ENV}.tfvars" \
+          -var image_tag="$app_version" -var infra_tag="$infra_version" \
+          -var side_cars="{\"fluentbit\": \"$fluentbit\", \"datadog_agent\": \"$datadog_agent\"}" \
+          -var=restore_from_snapshot=true -var=snapshot_identifier=$SNAPSHOT_ARN \
+          -replace=module.aurora.aws_rds_cluster.aurora_cluster \
+          -out=plan-$env_name.tfplan
+      else
+        terraform -chdir=terraform plan --lock-timeout=90s $plan_option \
+          -var-file="vars/${ENV}.tfvars" \
+          -var image_tag="$app_version" -var infra_tag="$infra_version" \
+          -var side_cars="{\"fluentbit\": \"$fluentbit\", \"datadog_agent\": \"$datadog_agent\"}" \
+          -out=plan-$env_name.tfplan
+      fi
+    - "printf '### Environment:   %s\n### App version:   %s\n### Infra version: %s\n### Snapshot:      %s\n' \"$ENV\" \"$app_version\" \"$infra_version\" \"$SNAPSHOT_ARN\""
+  variables:
+    ENV: $env_name
+    TF_WORKSPACE: $tf_workspace
+    SNAPSHOT_ARN: $snapshot_arn
+  artifacts: {}  # paths: [terraform/plan-*.tfplan]
+
+.throwaway_plan:
+  extends: .plan
+  variables:
+    TF_WORKSPACE: "default"
+    SNAPSHOT_ARN: ""
+  allow_failure: true
+  rules:
+    - if: $tf_workspace == $TF_WORKSPACE && $env_name == $ENV
+      # do not run if there is a plan for the same workspace/environment
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+
+plan:
+  extends: .plan
+  rules:
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "ws-destroy" && $tf_workspace != "default"
+    - if: $FIRE_DRILL == "true"
+  after_script:
+    - cp terraform/plan-$env_name.tfplan terraform/plan.tfplan
+  artifacts:
+    paths:
+      - terraform/
+      - "*.py"
+
+throwaway_plan_dev:
+  extends: .throwaway_plan
+  variables:
+    ENV: dev
+
+throwaway_plan_test:
+  extends: .throwaway_plan
+  variables:
+    ENV: test
+
+throwaway_plan_e2e:
+  extends: .throwaway_plan
+  variables:
+    ENV: e2e
+
+throwaway_plan_uat:
+  extends: .throwaway_plan
+  variables:
+    ENV: uat
+
+throwaway_plan_prod:
+  extends: .throwaway_plan
+  variables:
+    ENV: prod
+
+
+apply:
+  stage: deploy
+  extends: .deploy
+  script:
+    - |
+      if [ -n "$snapshot_arn" ] && [ "$ws_action" = "create" ]; then
+        (
+          source "$CI_PROJECT_DIR/scripts/assume_role.sh"
+          cluster_status="$(aws rds describe-db-clusters --query "DBClusters[?DBClusterIdentifier == '$aurora_cluster'].Status" --output text)"
+          final_snapshot_id="$aurora_cluster-final-$(date -u +'%Y-%m-%d-%H-%M')"
+          if [ "$cluster_status" = "available" ]; then
+            echo "Create snapshot before delete: $final_snapshot_id"
+            aws rds create-db-cluster-snapshot --db-cluster-snapshot-identifier "$final_snapshot_id" --db-cluster-identifier "$aurora_cluster"
+            while true; do
+              status=$(aws rds describe-db-cluster-snapshots --query "DBClusterSnapshots[?DBClusterSnapshotIdentifier == '$final_snapshot_id'].Status" --output text)
+              aws rds describe-db-cluster-snapshots --query "DBClusterSnapshots[?DBClusterSnapshotIdentifier == '$final_snapshot_id'].[@.DBClusterSnapshotIdentifier, @.Status]" --output text
+              if [ "$status" = "available" ]; then
+                break
+              fi
+              sleep 15
+            done
+          else
+            echo "Can not create snapshot: cluster is not available"
+          fi
+        )
+      fi
+    - terraform -chdir=terraform apply plan.tfplan
+    - |
+      if [ "$ws_action" = "create" ]; then
+        (
+          cd terraform
+          echo "AUTOMATION_TASKS=$(terraform output -json automation | jq -r .standalone_tasks)"
+          echo "AUTOMATION_ATHENA=$(terraform output -json automation | jq -r .athena_views)"
+          echo "STATIC_BUCKET=$(terraform output -raw statics_bucket)"
+          echo "MEDIA_BUCKET=$(terraform output -raw media_bucket)"
+          echo "SSM_PARAM_SNAPSHOT=$(terraform output -json ssm_parameters | jq -r .rds_snapshot.name)"
+          echo "SNAPSHOT_NAME=$(terraform output -json snapshot | jq -r .name)"
+          echo "CLOUDFLARE_HOSTS=$(terraform output -json cloudflare | jq -rc .hosts)"
+          echo "CLOUDFLARE_API_KEY_ARN=$(terraform output -json shared_secrets | jq -r .cloudflare_api_key.arn)"
+        ) | tee dot_env.txt
+      fi
+  variables:
+    TF_WORKSPACE: $tf_workspace
+  artifacts:
+    reports:
+      dotenv: dot_env.txt
+  rules:
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/ && $tf_workspace != "default" && $auto_approve == "true"
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+      when: manual
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE_TYPE == "ws-destroy" && $tf_workspace != "default"
+    - if: $FIRE_DRILL == "true"
+
+post_apply:
+  stage: deploy
+  extends: .deploy
+  needs:
+    - dot_env
+    - apply
+  timeout: 15m
+  script:
+    - source scripts/assume_role.sh
+    - |
+      start_automation() {
+        doc_name="$1"
+        aws ssm start-automation-execution --document-name "$doc_name" --query AutomationExecutionId --output text
+      }
+      start_automation_task() {
+        name="$1"
+        aws ssm start-automation-execution --document-name "$AUTOMATION_TASKS" --parameters "Task=$name" --query AutomationExecutionId --output text
+      }
+      wait_execution() {
+        id="$1"
+        until aws ssm get-automation-execution --automation-execution-id "$id" --query AutomationExecution.AutomationExecutionStatus --output text | grep -qE '^(Failed|Success|Cancelled|TimedOut)$'; do sleep 5; done
+        if ! aws ssm get-automation-execution --automation-execution-id "$id" --query AutomationExecution.AutomationExecutionStatus --output text | grep -qE '^Success$'; then
+          aws ssm get-automation-execution --automation-execution-id "$id"
+          return 1
+        fi
+      }
+    - |
+      if [ -n "$snapshot_arn" ]; then
+        aws ssm put-parameter --name="$SSM_PARAM_SNAPSHOT" --overwrite --tier=Standard --data-type=text --value="$SNAPSHOT_NAME"
+      fi
+    - collect_static=$(start_automation_task collect_static)
+    - migrate=$(start_automation_task migrate)
+    - athena=$(start_automation "$AUTOMATION_ATHENA")
+    - wait_execution "$collect_static"
+    - wait_execution "$migrate"
+    - wait_execution "$athena"
+    - aws s3 cp --recursive ./cdn_default_files "s3://$STATIC_BUCKET/static/"
+    - aws s3 cp --recursive ./cdn_default_files "s3://$MEDIA_BUCKET/media/"
+    - |
+      if [ "$env_name" != "prod" ]; then
+        data_cleanup=$(start_automation_task data_cleanup)
+        wait_execution "$data_cleanup"
+      fi
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+    - if: $FIRE_DRILL == "true"
+
+cache_invalidation:
+  stage: deploy
+  extends: .deploy
+  needs:
+    - dot_env
+    - apply
+    - post_apply
+  script:
+    - source scripts/assume_role.sh
+    - CLOUDFLARE_API_KEY="$(aws secretsmanager get-secret-value --secret-id "$CLOUDFLARE_API_KEY_ARN" --query SecretString --output text)"
+    - TODAY=$(python -c 'import datetime; print(datetime.datetime.now(tz=datetime.UTC).isoformat(timespec="seconds").replace("+00:00", "Z"))')
+    - NEXT_MONTH=$(python -c 'import datetime; print((datetime.datetime.now(tz=datetime.UTC)+datetime.timedelta(days=30)).isoformat(timespec="seconds").replace("+00:00", "Z"))')
+    - |
+      curl -sS -X GET "https://api.cloudflare.com/client/v4/accounts/397863aee1f991705318d5c53ab641f9/tokens/verify" \
+        -H "Authorization: Bearer $CLOUDFLARE_API_KEY" \
+        -H "Content-Type:application/json" \
+      | tee verify.json \
+      | jq
+    - test $(jq -r <verify.json .success) = true || exit 101
+    - test $(jq -r <verify.json .result.not_before) '<' "$TODAY" || exit 102
+    - test $(jq -r <verify.json .result.expires_on) '>' "$TODAY" || exit 103
+    - |
+      curl -sS "https://api.cloudflare.com/client/v4/zones/085621047a637f0a7ee5df5f96e3b32b/purge_cache" \
+        -H "Content-Type:application/json" \
+        -H "Authorization: Bearer $CLOUDFLARE_API_KEY" \
+        -d '{"hosts":'"$CLOUDFLARE_HOSTS"'}' \
+      | tee purge.json \
+      | jq
+    - test $(jq -r <purge.json .success) = true || exit 104
+    - test $(jq -r <verify.json .result.expires_on) '>' "$NEXT_MONTH" || (echo "API token expires soon"; exit 120)
+  allow_failure:
+    exit_codes:
+      - 120
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+    - if: $FIRE_DRILL == "true"
+
+add_tags:
+  stage: deploy
+  extends: .tag
+  needs:
+    - dot_env
+    - apply
+  script:
+    - scripts/tagger add-env-tags --env="$env_name" --add-latest=3 "$app_version"
+    - scripts/tagger --verbose list-tags
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+
+smoke_tests:
+  extends: .test_versions
+  stage: test
+  trigger:
+    project: genomicsengland/kmds-validation/panelapp-and-gmspanels-tests
+    branch: $PANELAPP_AUTOMATION_TESTS
+  variables:
+    APPLICATION: panelapp
+    ENV: $env_name
+    VERSION: $TEST_VERSION
+    SMOKE_TEST: "true"
+    SYSTEM_TEST: "false"
+    TF_WORKSPACE: $tf_workspace
+    XRAY_TEST_EXECUTION: $XRAY_TEST_EXECUTION
+    JIRA_ISSUE_KEY: $JIRA_TICKET
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+    - if: $FIRE_DRILL == "true"
+
+system_tests:
+  extends: .test_versions
+  stage: test
+  trigger:
+    project: genomicsengland/kmds-validation/panelapp-and-gmspanels-tests
+    branch: $PANELAPP_AUTOMATION_TESTS
+  variables:
+    APPLICATION: panelapp
+    ENV: $env_name
+    VERSION: $TEST_VERSION
+    SMOKE_TEST: "false"
+    SYSTEM_TEST: "true"
+    TF_WORKSPACE: $tf_workspace
+    XRAY_TEST_EXECUTION: $XRAY_TEST_EXECUTION
+    JIRA_ISSUE_KEY: $JIRA_TICKET
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $env_name !~ /^(dev|test)$/
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web|push)$/
+      when: manual
+  allow_failure: true

@@ -1,0 +1,53 @@
+.security_scan_config:
+  variables:
+    APP_NAME: panelapp
+    APP_TITLE: PanelApp
+    RESOURCE_OWNER_AWS_ASSUME_ROLE: "arn:aws:iam::${RESOURCE_OWNER_AWS_ACCOUNT_ID}:role/CIDeploy${APP_NAME}"
+    RESOURCE_USER_AWS_ASSUME_ROLE: "arn:aws:iam::${RESOURCE_USER_AWS_ACCOUNT_ID}:role/CIDeploy${APP_NAME}"
+    AWS_ACCOUNT_ID_DEV: "577192787797"
+    AWS_ACCOUNT_ID_TEST: "455662437776"
+    AWS_ACCOUNT_ID_E2E: "875605549679"
+    AWS_ACCOUNT_ID_UAT: "400119055163"
+    AWS_ACCOUNT_ID_PROD: "876663091628"
+    AWS_ACCOUNT_NAME_PREFIX: $APP_NAME
+    ECR_ACCOUNT_ID: $AWS_ACCOUNT_ID_DEV
+    ECR_ACCOUNT_NAME: "${AWS_ACCOUNT_NAME_PREFIX}_dev"
+    ECR_REPOSITORIES: $APP_NAME
+    JIRA_COMPONENT: $APP_TITLE
+    JIRA_CUSTOM_FIELD_ACCEPTANCE_CRITERIA: "customfield_10701"
+    JIRA_CUSTOM_FIELD_EPIC: "customfield_10007"
+    JIRA_CUSTOM_FIELD_EPIC_NAME: "customfield_10008"
+    JIRA_CUSTOM_FIELD_SPRINT: "customfield_10006"
+    JIRA_CUSTOM_FIELD_STORY_POINTS: "customfield_10004"
+    JIRA_EPIC_TITLE_PATTERN:  "PanelApp / GMS Panels security fixes (Q{Q} {YYYY1}/{YY2})"
+    JIRA_EPIC_COMPONENTS: PanelApp,GMS Panels
+    JIRA_PROJECT_KEY: PANELAPP
+    JIRA_SPRINT_ID: ""
+    JIRA_TRANSITIONS_TO_DESIRED_STATE: 431 461
+    JIRA_EPIC_TRANSITIONS_TO_DESIRED_STATE: 21 41
+    SUPPRESSION_LIST: |
+      Security Hub: 3.5 AWS Config should be enabled and use the service-linked role for resource recording
+      Security Hub: AWS KMS keys should not be deleted unintentionally
+      Security Hub: Application, Gateway, and Network Load Balancers should have deletion protection enabled
+      Security Hub: Config.1 AWS Config should be enabled and use the service-linked role for resource recording
+      Security Hub: ECS containers should be limited to read-only access to root filesystems
+      Security Hub: Imported and ACM-issued certificates should be renewed after a specified time period
+      Security Hub: RDS DB clusters should be configured for multiple Availability Zones
+      Security Hub: RDS instances should have automatic backups enabled
+      Security Hub: S3 general purpose buckets should have Object Lock enabled
+      Security Hub: S3 general purpose buckets should have event notifications enabled
+      Security Hub: S3 general purpose buckets should have server access logging enabled
+      Security Hub: VPCs should be configured with an interface endpoint for Docker Registry
+      Security Hub: VPCs should be configured with an interface endpoint for ECR API
+      Security Hub: VPCs should be configured with an interface endpoint for Systems Manager
+      Security Hub: VPCs should be configured with an interface endpoint for Systems Manager Incident Manager
+      Security Hub: VPCs should be configured with an interface endpoint for Systems Manager Incident Manager Contacts
+.attach_security_scan:
+  extends: .security_scan_base
+  stage: test
+  variables:
+    ENV: $env_name
+  rules:
+    - if: $ws_action == "destroy"
+      when: never
+    - if: $CI_PIPELINE_SOURCE =~ /^(web)$/

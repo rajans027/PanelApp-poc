@@ -1,0 +1,55 @@
+block-list-secret-scan: []
+compact: true
+custom-tool-name: Checkov
+download-external-modules: false
+enable-secret-scan-all-files: true
+evaluate-variables: true
+framework:
+  - all
+mask: []
+#output:
+#  - cli
+#  - json
+#  - junitxml
+#output-file-path: console,checkov.json,checkov.xml
+quiet: true
+secrets-history-timeout: 12h
+secrets-scan-file-type: []
+skip-check:
+# Encryption:
+  - CKV_AWS_7  # Ensure rotation for customer created CMKs is enabled
+  - CKV_AWS_27  # Ensure all data stored in the SQS queue is encrypted
+  - CKV_AWS_145  # Ensure that S3 buckets are encrypted with KMS by default
+  - CKV_AWS_158  # Ensure that CloudWatch Log Group is encrypted by KMS
+  - CKV_AWS_354  # Ensure RDS Performance Insights are encrypted using KMS CMKs
+  - CKV2_AWS_34  # AWS SSM Parameter should be Encrypted
+# IAM
+  - CKV_AWS_109  # Ensure IAM policies does not allow permissions management / resource exposure without constraints
+  - CKV_AWS_111  # Ensure IAM policies does not allow write access without constraints
+  - CKV_AWS_249  # Ensure that the Execution Role ARN and the Task Role ARN are different in ECS Task definitions
+  - CKV_AWS_288  # Ensure IAM policies does not allow data exfiltration
+  - CKV_AWS_289  # Ensure IAM policies does not allow permissions management / resource exposure without constraints
+  - CKV_AWS_290  # Ensure IAM policies does not allow write access without constraints
+  - CKV_AWS_355  # Ensure no IAM policies documents allow "*" as a statement's resource for restrictable actions
+  - CKV_AWS_356  # Ensure no IAM policies documents allow "*" as a statement's resource for restrictable actions
+# RDS
+  - CKV_AWS_118  # Ensure that enhanced monitoring is enabled for Amazon RDS instances
+  - CKV_AWS_139  # Ensure that RDS clusters have deletion protection enabled
+  - CKV_AWS_162  # Ensure RDS cluster has IAM authentication enabled
+  - CKV_AWS_226  # Ensure DB instance gets all minor upgrades automatically
+  - CKV_AWS_313  # Ensure RDS cluster configured to copy tags to snapshots
+  - CKV2_AWS_8  # Ensure that RDS clusters has backup plan of AWS Backup
+  - CKV2_AWS_27  # Ensure Postgres RDS as aws_rds_cluster has Query Logging enabled
+# WAF/CDN
+  - CKV_AWS_192  # Ensure WAF prevents message lookup in Log4j2. See CVE-2021-44228 aka log4jshell
+  - CKV_AWS_305  # Ensure CloudFront distribution has a default root object configured
+  - CKV_AWS_310  # Ensure CloudFront distributions should have origin failover configured
+  - CKV_AWS_374  # Ensure AWS CloudFront web distribution has geo restriction enabled
+  - CKV2_AWS_31  # Ensure WAF2 has a Logging Configuration
+  - CKV2_AWS_47  # Ensure AWS CloudFront attached WAFv2 WebACL is configured with AMR for Log4j Vulnerability
+# Monitoring
+  - CKV_AWS_18  # Ensure the S3 bucket has access logging enabled
+# won't fix:
+  - CKV2_AWS_62  # Ensure S3 buckets should have event notifications enabled
+  - CKV_AWS_144  # Ensure that S3 bucket has cross-region replication enabled
+summary-position: bottom

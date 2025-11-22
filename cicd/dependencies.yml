@@ -1,0 +1,11 @@
+variables:
+  PANELAPP_VERSION: 3.28.0
+
+.test_versions:
+  variables:
+    PANELAPP_AUTOMATION_TESTS: panelapp-5440
+
+.side_cars:
+  variables:
+    fluentbit: public.ecr.aws/aws-observability/aws-for-fluent-bit:stable
+    datadog_agent: 877059142592.dkr.ecr.eu-west-2.amazonaws.com/ce_org_datadog_images:2025.10.21

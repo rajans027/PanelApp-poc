@@ -1,0 +1,8 @@
+region = "eu-west-2"
+bucket = "876663091628-terraform"
+key = "panelapp/terraform.tfstate"
+encrypt = true
+dynamodb_table = "terraform-state-lock_panelapp_prod"
+assume_role = {
+    role_arn = "arn:aws:iam::876663091628:role/CIDeploypanelapp"
+}

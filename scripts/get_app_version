@@ -1,0 +1,22 @@
+#!/bin/sh
+
+AWS_ASSUME_ROLE="$1"
+if [ -z "$AWS_ASSUME_ROLE" ]; then
+  echo "app version not set" >&2
+  exit
+fi
+
+credentials=$(aws sts assume-role \
+      --role-arn "$AWS_ASSUME_ROLE" \
+      --role-session-name "gitlab-ci-${CI_PROJECT_NAME}-${CI_PIPELINE_IID}" \
+      --query "Credentials.[AccessKeyId,SecretAccessKey,SessionToken]" \
+      --output text
+  )
+# shellcheck disable=SC2183
+# shellcheck disable=SC2046
+# shellcheck disable=SC2086
+export $(printf "AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s AWS_SESSION_TOKEN=%s" $credentials)
+
+version=$(aws --region eu-west-2 ssm get-parameter --name /panelapp/version/application --query Parameter.Value --output text)
+printf "version=%s\n" "$version" >&2
+echo "$version"
